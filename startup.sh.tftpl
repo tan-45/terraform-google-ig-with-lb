@@ -1,0 +1,277 @@
+
+#!/bin/bash
+
+set -euxo pipefail
+
+exec > >(tee -a /var/log/flask-demo-startup.log | logger -t flask-demo-startup -s 2>/dev/console) 2>&1
+
+# ---------------------------------------------------------
+# Configure Nginx.
+# This runs on both first boot and subsequent reboots.
+# ---------------------------------------------------------
+configure_nginx() {
+    cat > /etc/nginx/sites-available/flask-demo <<'NGINX'
+server {
+    listen 80 default_server;
+    server_name _;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+NGINX
+
+    # Remove default and temporary configurations.
+    rm -f /etc/nginx/sites-enabled/default
+    rm -f /etc/nginx/sites-enabled/flask-app
+
+    # Ensure only the intended Flask site is enabled.
+    ln -sfn /etc/nginx/sites-available/flask-demo \
+        /etc/nginx/sites-enabled/flask-demo
+
+    nginx -t
+}
+
+# ---------------------------------------------------------
+# Wait for an HTTP endpoint.
+# Arguments: description, URL, number of attempts.
+# Each attempt waits up to 5 seconds.
+# ---------------------------------------------------------
+wait_for_endpoint() {
+    ENDPOINT_NAME="$1"
+    ENDPOINT_URL="$2"
+    MAX_ATTEMPTS="$3"
+
+    echo "Waiting for $ENDPOINT_NAME..."
+
+    for i in $(seq 1 "$MAX_ATTEMPTS"); do
+        if curl -fsS "$ENDPOINT_URL" >/dev/null; then
+            echo "$ENDPOINT_NAME is ready."
+            return 0
+        fi
+
+        echo "Attempt $i/$MAX_ATTEMPTS: $ENDPOINT_NAME is not ready."
+        sleep 5
+    done
+
+    echo "ERROR: $ENDPOINT_NAME did not become ready."
+    return 1
+}
+
+# ---------------------------------------------------------
+# Existing installation: configure and restart services.
+# ---------------------------------------------------------
+if [ -f /var/lib/flask-demo-installed ]; then
+
+    echo "Existing installation detected."
+
+    configure_nginx
+
+    systemctl daemon-reload
+    systemctl restart cloud-sql-proxy
+    systemctl restart flask-demo
+    systemctl restart nginx
+
+    if ! wait_for_endpoint \
+        "Gunicorn" \
+        "http://127.0.0.1:8000/healthz" \
+        60; then
+
+        systemctl status flask-demo --no-pager || true
+        journalctl -u flask-demo -n 100 --no-pager || true
+        exit 1
+    fi
+
+    if ! wait_for_endpoint \
+        "Nginx" \
+        "http://127.0.0.1/healthz" \
+        12; then
+
+        systemctl status nginx --no-pager || true
+        journalctl -u nginx -n 100 --no-pager || true
+        exit 1
+    fi
+
+    echo "Existing Flask application is ready."
+    exit 0
+fi
+
+# ---------------------------------------------------------
+# First-time installation.
+# ---------------------------------------------------------
+echo "Starting first-time Flask application installation."
+
+apt-get update
+
+apt-get install -y \
+    python3 \
+    python3-venv \
+    python3-pip \
+    nginx \
+    curl \
+    ca-certificates \
+    openssl
+
+# Create application users.
+id flaskapp >/dev/null 2>&1 || \
+    useradd --system --home-dir /opt/flask-demo \
+    --shell /usr/sbin/nologin flaskapp
+
+id cloudsql-proxy >/dev/null 2>&1 || \
+    useradd --system --home-dir /nonexistent \
+    --shell /usr/sbin/nologin cloudsql-proxy
+
+mkdir -p /opt/flask-demo/templates
+
+# ---------------------------------------------------------
+# Install pinned Cloud SQL Auth Proxy version.
+# ---------------------------------------------------------
+curl -fL \
+    "https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/v${cloud_sql_proxy_version}/cloud-sql-proxy.linux.amd64" \
+    -o /usr/local/bin/cloud-sql-proxy
+
+chmod 0755 /usr/local/bin/cloud-sql-proxy
+
+# ---------------------------------------------------------
+# Install Flask application files.
+# ---------------------------------------------------------
+echo '${app_py_b64}' | base64 --decode \
+    > /opt/flask-demo/app.py
+
+echo '${index_html_b64}' | base64 --decode \
+    > /opt/flask-demo/templates/index.html
+
+chown -R flaskapp:flaskapp /opt/flask-demo
+
+# ---------------------------------------------------------
+# Create Python virtual environment.
+# ---------------------------------------------------------
+python3 -m venv /opt/flask-demo/venv
+
+/opt/flask-demo/venv/bin/pip install --upgrade pip
+
+/opt/flask-demo/venv/bin/pip install \
+    Flask==3.1.1 \
+    gunicorn==23.0.0 \
+    psycopg2-binary==2.9.10 \
+    google-cloud-secret-manager==2.24.0
+
+chown -R flaskapp:flaskapp /opt/flask-demo
+
+# ---------------------------------------------------------
+# Application environment variables.
+# ---------------------------------------------------------
+cat > /etc/flask-demo.env <<EOF
+DB_HOST=127.0.0.1
+DB_PORT=5432
+DB_NAME=${db_name}
+DB_USER=${db_user}
+DB_PASSWORD_SECRET=${db_secret_version}
+FLASK_SECRET_KEY=$(openssl rand -hex 32)
+EOF
+
+chown root:flaskapp /etc/flask-demo.env
+chmod 0640 /etc/flask-demo.env
+
+# ---------------------------------------------------------
+# Cloud SQL Auth Proxy systemd service.
+# ---------------------------------------------------------
+cat > /etc/systemd/system/cloud-sql-proxy.service <<EOF
+[Unit]
+Description=Cloud SQL Auth Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudsql-proxy
+ExecStart=/usr/local/bin/cloud-sql-proxy --address 127.0.0.1 --port 5432 ${instance_connection_name}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# ---------------------------------------------------------
+# Flask/Gunicorn systemd service.
+# ---------------------------------------------------------
+cat > /etc/systemd/system/flask-demo.service <<'EOF'
+[Unit]
+Description=Thinknyx Flask Demo
+After=network-online.target cloud-sql-proxy.service
+Wants=network-online.target
+Requires=cloud-sql-proxy.service
+
+[Service]
+User=flaskapp
+Group=flaskapp
+WorkingDirectory=/opt/flask-demo
+EnvironmentFile=/etc/flask-demo.env
+
+ExecStart=/opt/flask-demo/venv/bin/gunicorn \
+    --workers 2 \
+    --bind 127.0.0.1:8000 \
+    --timeout 30 \
+    app:app
+
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# ---------------------------------------------------------
+# Configure Nginx reverse proxy.
+# ---------------------------------------------------------
+configure_nginx
+
+# ---------------------------------------------------------
+# Reload systemd and start services.
+# ---------------------------------------------------------
+systemctl daemon-reload
+
+systemctl enable --now cloud-sql-proxy
+systemctl enable --now flask-demo
+systemctl enable --now nginx
+systemctl restart nginx
+
+# ---------------------------------------------------------
+# Validate Gunicorn health endpoint.
+# ---------------------------------------------------------
+if ! wait_for_endpoint \
+    "Gunicorn" \
+    "http://127.0.0.1:8000/healthz" \
+    60; then
+
+    systemctl status flask-demo --no-pager || true
+    journalctl -u flask-demo -n 100 --no-pager || true
+    exit 1
+fi
+
+# ---------------------------------------------------------
+# Validate Nginx health endpoint.
+# ---------------------------------------------------------
+if ! wait_for_endpoint \
+    "Nginx" \
+    "http://127.0.0.1/healthz" \
+    12; then
+
+    systemctl status nginx --no-pager || true
+    journalctl -u nginx -n 100 --no-pager || true
+    exit 1
+fi
+
+# ---------------------------------------------------------
+# Mark installation complete only after successful checks.
+# ---------------------------------------------------------
+touch /var/lib/flask-demo-installed
+
+echo "Flask application installation completed successfully."
+ 
